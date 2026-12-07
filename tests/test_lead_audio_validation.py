@@ -288,3 +288,421 @@ def test_source_audio_does_not_serve_partial_copy(workspace, tmp_path, monkeypat
     response = client.get(url)
     assert response.status_code == 200 and response.content == source.read_bytes()
     assert response.headers['content-type'] == 'audio/wav'
+
+
+@pytest.mark.parametrize('range_header', [None, 'bytes=4-11'])
+def test_source_audio_in_flight_survives_authenticated_song_delete(workspace, monkeypatch, tmp_path, range_header):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    import anyio
+    from fastapi.testclient import TestClient
+
+    from audio_score_tool import song_delete_api
+    from audio_score_tool.api import app
+    from audio_score_tool.song_tombstones import SongTombstoneStore
+
+    store = workspace
+    path = store.asset_root / 'test/original-audio.wav'
+    audio = b'0123456789abcdefghijklmnopqrstuvwxyz'
+    path.write_bytes(audio)
+    monkeypatch.setenv('AST_API_TOKEN', 'owned-test-token')
+    monkeypatch.setattr(song_delete_api, '_song_store', store)
+    monkeypatch.setattr(song_delete_api, '_tombstones', SongTombstoneStore(tmp_path / 'tombstones.sqlite'))
+    monkeypatch.setattr(song_delete_api, '_require_song', lambda song_id: store.get(song_id))
+    client = TestClient(app)
+    auth = {'X-AudioScore-Token': 'owned-test-token'}
+    headers = {**auth, **({'Range': range_header} if range_header else {})}
+    url = '/api/songs/test/source-audio?expected_revision=1'
+    expected = client.get(url, headers=headers)
+    assert expected.status_code == (206 if range_header else 200)
+    entered, release = Event(), Event()
+    from contextlib import asynccontextmanager
+    original_open = api._source_reader
+    @asynccontextmanager
+    async def paused_open(file):
+        entered.set()
+        assert await anyio.to_thread.run_sync(release.wait, 10)
+        async with original_open(file) as reader:
+            yield reader
+    monkeypatch.setattr(api, '_source_reader', paused_open)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(client.get, url, headers=headers)
+        assert entered.wait(10)
+        try:
+            deleted = client.delete('/api/songs/test', headers=auth)
+            assert deleted.status_code == 200, deleted.text
+            assert not path.exists()
+        finally:
+            release.set()
+        actual = pending.result(timeout=10)
+    assert actual.status_code == expected.status_code
+    assert actual.content == expected.content == (audio[4:12] if range_header else audio)
+    for header in ('content-type', 'content-length', 'etag', 'last-modified', 'accept-ranges', 'cache-control'):
+        assert actual.headers[header] == expected.headers[header]
+    if range_header:
+        assert actual.headers['content-range'] == expected.headers['content-range']
+    assert client.get(url, headers=auth).status_code == 404
+    assert not list(store.asset_root.glob('.source-audio-*'))
+
+
+@pytest.mark.parametrize('link_error', ['EXDEV', 'EPERM', 'EACCES'])
+def test_source_audio_cross_device_copy_preserves_range_validators_and_cleans_errors(workspace, monkeypatch, link_error):
+    import errno
+
+    from fastapi.testclient import TestClient
+
+    from audio_score_tool.api import app
+
+    client = TestClient(app)
+    url = '/api/songs/test/source-audio?expected_revision=1'
+    original = client.get(url)
+    assert original.status_code == 200
+    def cross_device(*args, **kwargs):
+        raise OSError(getattr(errno, link_error), 'link unavailable')
+    monkeypatch.setattr(api.os, 'link', cross_device)
+    copied = client.get(url, headers={'Range': 'bytes=1-4', 'If-Range': original.headers['etag']})
+    assert copied.status_code == 206 and copied.content == original.content[1:5]
+    assert copied.headers['etag'] == original.headers['etag']
+    assert copied.headers['last-modified'] == original.headers['last-modified']
+    assert copied.headers['content-range'] == f'bytes 1-4/{len(original.content)}'
+    assert client.get(url, headers={'Range': 'bytes=1-4', 'If-Range': '"other"'}).content == original.content
+    assert client.get(url, headers={'Range': 'bytes=999-1000'}).status_code == 416
+    assert client.get(url, headers={'Range': 'bytes=invalid'}).status_code == 400
+    assert client.head(url).status_code == 405
+    assert not list(workspace.asset_root.glob('.source-audio-*'))
+
+
+def test_source_audio_disables_pathsend_and_cleans_on_cancel(workspace, monkeypatch):
+    import anyio
+    from fastapi import FastAPI
+
+    app = FastAPI()
+    app.include_router(api.router)
+    scope = {'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1', 'method': 'GET',
+             'scheme': 'http', 'path': '/api/songs/test/source-audio',
+             'raw_path': b'/api/songs/test/source-audio', 'query_string': b'expected_revision=1',
+             'root_path': '', 'headers': [], 'client': ('test', 1), 'server': ('test', 80),
+             'extensions': {'http.response.pathsend': {}}}
+    async def receive():
+        return {'type': 'http.request', 'body': b'', 'more_body': False}
+    async def check(cancel):
+        messages = []
+        async def send(message):
+            messages.append(message)
+            if cancel and message['type'] == 'http.response.start':
+                raise anyio.get_cancelled_exc_class()()
+        if cancel:
+            with pytest.raises(anyio.get_cancelled_exc_class()):
+                await app(scope, receive, send)
+        else:
+            await app(scope, receive, send)
+            assert not any(message['type'] == 'http.response.pathsend' for message in messages)
+            assert b''.join(message.get('body', b'') for message in messages) == b'owned original'
+        assert not list(workspace.asset_root.glob('.source-audio-*'))
+    anyio.run(check, False)
+    anyio.run(check, True)
+    async def cancel_before_response(*args):
+        raise anyio.get_cancelled_exc_class()()
+    monkeypatch.setattr(api._SourceAudioResponse, '__call__', cancel_before_response)
+    anyio.run(check, True)
+
+
+@pytest.mark.parametrize('cancel_kind', ['scope', 'native', 'delete'])
+def test_source_snapshot_worker_keeps_http_responsive_and_cleans_after_cancellation(workspace, monkeypatch, tmp_path, cancel_kind):
+    import asyncio
+    import errno
+    from threading import Event
+
+    import anyio
+    import httpx
+    from fastapi import FastAPI
+
+    from audio_score_tool import song_delete_api
+    from audio_score_tool.api_token import ApiTokenMiddleware
+    from audio_score_tool.song_tombstones import SongTombstoneStore
+
+    app = FastAPI()
+    app.add_middleware(ApiTokenMiddleware)
+    app.include_router(api.router)
+    app.include_router(song_delete_api.router)
+    monkeypatch.setattr(song_delete_api, '_song_store', workspace)
+    monkeypatch.setattr(song_delete_api, '_tombstones', SongTombstoneStore(tmp_path / 'tombstones.sqlite'))
+    monkeypatch.setattr(song_delete_api, '_require_song', lambda song_id: workspace.get(song_id))
+    @app.get('/ping')
+    def ping():
+        return {'ok': True}
+    monkeypatch.setenv('AST_API_TOKEN', 'owned-test-token')
+    entered, release = Event(), Event()
+    original_open = api._open_source
+    def cross_device(*args, **kwargs):
+        raise OSError(errno.EXDEV, 'cross-device')
+    class BlockedReader:
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            self.wrapped.close()
+        def fileno(self):
+            return self.wrapped.fileno()
+        def read(self, size):
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError('copy did not resume')
+            return self.wrapped.read(size)
+    monkeypatch.setattr(api.os, 'link', cross_device)
+    monkeypatch.setattr(api, '_open_source', lambda path: BlockedReader(original_open(path)))
+    async def run():
+        done = anyio.Event()
+        scope = anyio.CancelScope()
+        response = []
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test',
+                                     headers={'X-AudioScore-Token': 'owned-test-token'}) as client:
+            async def transfer():
+                try:
+                    with scope:
+                        response.append(await client.get('/api/songs/test/source-audio?expected_revision=1'))
+                finally:
+                    done.set()
+            async with anyio.create_task_group() as tasks:
+                if cancel_kind != 'native':
+                    tasks.start_soon(transfer)
+                    task = None
+                else:
+                    task = asyncio.create_task(transfer())
+                assert await anyio.to_thread.run_sync(entered.wait, 5)
+                try:
+                    with anyio.fail_after(2):
+                        other = await client.get('/ping')
+                    assert other.status_code == 200 and other.json() == {'ok': True}
+                    if cancel_kind == 'delete':
+                        deleted = await client.delete('/api/songs/test')
+                        assert deleted.status_code == 200
+                        assert not (workspace.asset_root / 'test/original-audio.wav').exists()
+                    elif task is None:
+                        scope.cancel()
+                    else:
+                        task.cancel()
+                    await anyio.sleep(.05)
+                    if task is not None:
+                        task.cancel()
+                        await anyio.sleep(.05)
+                    assert not done.is_set()
+                    assert list(workspace.asset_root.glob('.source-audio-*'))
+                finally:
+                    release.set()
+                with anyio.fail_after(5):
+                    await done.wait()
+                if task is not None:
+                    await asyncio.gather(task, return_exceptions=True)
+                if cancel_kind == 'delete':
+                    assert response[0].status_code == 200 and response[0].content == b'owned original'
+                    assert (await client.get('/api/songs/test/source-audio?expected_revision=1')).status_code == 404
+            assert not list(workspace.asset_root.glob('.source-audio-*'))
+    anyio.run(run)
+
+
+@pytest.mark.parametrize('range_header', [None, 'bytes=0-4', 'bytes=0-1,4-5'])
+@pytest.mark.parametrize('cancel_kind', ['scope', 'native'])
+def test_source_reader_closes_on_body_cancellation(workspace, monkeypatch, range_header, cancel_kind):
+    import asyncio
+
+    import anyio
+    from fastapi import FastAPI
+
+    app = FastAPI()
+    app.include_router(api.router)
+    original_open = api._open_source
+    readers = []
+    def capture(path):
+        reader = original_open(path)
+        readers.append(reader)
+        return reader
+    monkeypatch.setattr(api, '_open_source', capture)
+    headers = [(b'range', range_header.encode())] if range_header else []
+    scope = {'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1', 'method': 'GET',
+             'scheme': 'http', 'path': '/api/songs/test/source-audio',
+             'raw_path': b'/api/songs/test/source-audio', 'query_string': b'expected_revision=1',
+             'root_path': '', 'headers': headers, 'client': ('test', 1), 'server': ('test', 80)}
+    async def run():
+        cancel_scope = anyio.CancelScope()
+        async def receive():
+            return {'type': 'http.request', 'body': b'', 'more_body': False}
+        async def send(message):
+            if message['type'] == 'http.response.body':
+                if cancel_kind == 'scope':
+                    cancel_scope.cancel()
+                else:
+                    asyncio.current_task().cancel()
+                await anyio.sleep(0)
+        with cancel_scope:
+            try:
+                await app(scope, receive, send)
+            except asyncio.CancelledError:
+                if cancel_kind != 'native':
+                    raise
+        assert readers and readers[0].closed
+        assert not list(workspace.asset_root.glob('.source-audio-*'))
+    anyio.run(run)
+
+
+@pytest.mark.parametrize('operation,range_header', [('read', None), ('seek', 'bytes=0-4')])
+@pytest.mark.parametrize('cancel_kind', ['scope', 'native'])
+def test_source_reader_joins_blocked_io_before_close(workspace, monkeypatch, operation, range_header, cancel_kind):
+    import asyncio
+    from threading import Event
+
+    import anyio
+    import httpx
+    from fastapi import FastAPI
+
+    from audio_score_tool.api_token import ApiTokenMiddleware
+
+    app = FastAPI()
+    app.add_middleware(ApiTokenMiddleware)
+    app.include_router(api.router)
+    @app.get('/ping')
+    def ping():
+        return {'ok': True}
+    monkeypatch.setenv('AST_API_TOKEN', 'owned-test-token')
+    entered, release, finished = Event(), Event(), Event()
+    readers = []
+    original_open = api._open_source
+    class Reader:
+        def __init__(self, file):
+            self.file = file
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            assert finished.is_set()
+            self.file.close()
+        def read(self, size):
+            return self.io('read', size)
+        def seek(self, offset):
+            return self.io('seek', offset)
+        def io(self, name, value):
+            if name == operation:
+                entered.set()
+                assert release.wait(10)
+                finished.set()
+            return getattr(self.file, name)(value)
+    def capture(path):
+        reader = Reader(original_open(path))
+        readers.append(reader)
+        return reader
+    monkeypatch.setattr(api, '_open_source', capture)
+    async def run():
+        cancel_scope = anyio.CancelScope()
+        done = anyio.Event()
+        headers = {'X-AudioScore-Token': 'owned-test-token'}
+        if range_header:
+            headers['Range'] = range_header
+        messages = []
+        scope = {'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1', 'method': 'GET',
+                 'scheme': 'http', 'path': '/api/songs/test/source-audio',
+                 'raw_path': b'/api/songs/test/source-audio', 'query_string': b'expected_revision=1',
+                 'root_path': '', 'headers': [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+                 'client': ('test', 1), 'server': ('test', 80)}
+        async def receive():
+            return {'type': 'http.request', 'body': b'', 'more_body': False}
+        async def send(message):
+            messages.append(message)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test', headers=headers) as client:
+            async def transfer():
+                try:
+                    with cancel_scope:
+                        await app(scope, receive, send)
+                finally:
+                    done.set()
+            task = asyncio.create_task(transfer())
+            assert await anyio.to_thread.run_sync(entered.wait, 5)
+            try:
+                with anyio.fail_after(2):
+                    assert (await client.get('/ping')).status_code == 200
+                sent_before_cancel = len(messages)
+                if cancel_kind == 'scope':
+                    cancel_scope.cancel()
+                else:
+                    task.cancel()
+                    await anyio.sleep(.05)
+                    task.cancel()
+                await anyio.sleep(.05)
+                assert not done.is_set() and not readers[0].file.closed
+            finally:
+                release.set()
+            with anyio.fail_after(5):
+                await done.wait()
+            await asyncio.gather(task, return_exceptions=True)
+            assert finished.is_set() and readers[0].file.closed
+            assert len(messages) == sent_before_cancel
+            assert not list(workspace.asset_root.glob('.source-audio-*'))
+    anyio.run(run)
+
+
+@pytest.mark.parametrize('range_header', [None, 'bytes=0-8', 'bytes=0-5,8-13'])
+def test_source_audio_delete_after_first_streamed_chunk(workspace, monkeypatch, tmp_path, range_header):
+    import anyio
+    import httpx
+    from fastapi import FastAPI
+
+    from audio_score_tool import song_delete_api
+    from audio_score_tool.api_token import ApiTokenMiddleware
+    from audio_score_tool.song_tombstones import SongTombstoneStore
+
+    app = FastAPI()
+    app.add_middleware(ApiTokenMiddleware)
+    app.include_router(api.router)
+    app.include_router(song_delete_api.router)
+    monkeypatch.setattr(song_delete_api, '_song_store', workspace)
+    monkeypatch.setattr(song_delete_api, '_tombstones', SongTombstoneStore(tmp_path / 'tombstones.sqlite'))
+    monkeypatch.setattr(song_delete_api, '_require_song', lambda song_id: workspace.get(song_id))
+    monkeypatch.setattr(api._SourceAudioResponse, 'chunk_size', 4)
+    monkeypatch.setenv('AST_API_TOKEN', 'owned-test-token')
+    headers = [(b'x-audioscore-token', b'owned-test-token')]
+    if range_header:
+        headers.append((b'range', range_header.encode()))
+    scope = {'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1', 'method': 'GET',
+             'scheme': 'http', 'path': '/api/songs/test/source-audio',
+             'raw_path': b'/api/songs/test/source-audio', 'query_string': b'expected_revision=1',
+             'root_path': '', 'headers': headers, 'client': ('test', 1), 'server': ('test', 80)}
+    async def run():
+        messages = []
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test',
+                                     headers={'X-AudioScore-Token': 'owned-test-token'}) as client:
+            baseline = await client.get('/api/songs/test/source-audio?expected_revision=1',
+                                        headers={'Range': range_header} if range_header else {})
+            async def receive():
+                return {'type': 'http.request', 'body': b'', 'more_body': False}
+            async def send(message):
+                messages.append(message)
+                if message['type'] == 'http.response.body' and message.get('body') == b'owne':
+                    assert (await client.delete('/api/songs/test')).status_code == 200
+                    assert not (workspace.asset_root / 'test').exists()
+            await app(scope, receive, send)
+            actual_headers = dict(messages[0]['headers'])
+            actual = b''.join(m.get('body', b'') for m in messages)
+            expected = baseline.content
+            if range_header and ',' in range_header:
+                old_boundary = baseline.headers['content-type'].split('boundary=')[1].encode()
+                new_boundary = actual_headers[b'content-type'].split(b'boundary=')[1]
+                expected = expected.replace(old_boundary, new_boundary)
+            assert actual == expected
+            assert actual_headers[b'etag'].decode() == baseline.headers['etag']
+            assert (await client.get('/api/songs/test/source-audio?expected_revision=1')).status_code == 404
+            assert not list(workspace.asset_root.glob('.source-audio-*'))
+    anyio.run(run)
+
+
+def test_source_open_closes_descriptor_if_fdopen_fails(workspace, monkeypatch):
+    import os
+
+    opened = []
+    def fail(fd, mode):
+        opened.append(fd)
+        raise OSError('fdopen failed')
+    monkeypatch.setattr(api.os, 'fdopen', fail)
+    with pytest.raises(OSError, match='fdopen failed'):
+        api._open_source(workspace.asset_root / 'test/original-audio.wav')
+    with pytest.raises(OSError):
+        os.fstat(opened[0])

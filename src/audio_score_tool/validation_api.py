@@ -1,12 +1,21 @@
 from __future__ import annotations
 
+import asyncio
+import errno
 import math
+import os
+import stat
+import tempfile
+from contextlib import asynccontextmanager
 from pathlib import Path
+from secrets import token_hex
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, HTTPException, Query
+import anyio
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
+from starlette.datastructures import MutableHeaders
 
 from .audio_symbol_validation import AudioSymbolValidationError, validate_audio_symbol
 from .lead_audio_validation import validate_lead_audio
@@ -150,8 +159,164 @@ def _source_audio(song_id: str) -> Path | None:
                          and candidate.resolve().parent == root.resolve()) else None
 
 
-@router.get("/api/songs/{song_id}/source-audio")
-def get_source_audio(song_id: str, expected_revision: int = Query(..., ge=1)) -> FileResponse:
+def _open_source(path: Path):
+    if os.name != "nt":
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    else:
+        fd = _open_windows_source(path)
+    try:
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _open_windows_source(path: Path):
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    handle = create(str(path), 0x80000000, 7, None, 3, 0x80, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(handle)
+        raise
+    return fd
+
+
+async def _joined_worker(func, *args):
+    worker = asyncio.create_task(anyio.to_thread.run_sync(func, *args))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        with anyio.CancelScope(shield=True):
+            while not worker.done():
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if worker.done() and not worker.cancelled():
+                worker.exception()
+        raise
+
+
+@asynccontextmanager
+async def _source_reader(path):
+    await anyio.lowlevel.checkpoint()
+    with _open_source(path) as reader:
+        yield reader
+
+
+class _SourceAudioResponse(FileResponse):
+    async def __call__(self, scope, receive, send):
+        # A server-owned pathsend can outlive the request-scoped snapshot.
+        scope = {**scope, "extensions": {k: v for k, v in scope.get("extensions", {}).items()
+                                         if k != "http.response.pathsend"}}
+        await super().__call__(scope, receive, send)
+
+    # Adapted from Starlette FileResponse (BSD-3-Clause; see NOTICE) for owned file I/O.
+    async def _handle_simple(self, send, send_header_only, send_pathsend):
+        await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+        if send_header_only:
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return
+        async with _source_reader(self.path) as reader:
+            more = True
+            while more:
+                chunk = await _joined_worker(reader.read, self.chunk_size)
+                more = len(chunk) == self.chunk_size
+                await send({"type": "http.response.body", "body": chunk, "more_body": more})
+
+    async def _handle_single_range(self, send, start, end, file_size, send_header_only):
+        headers = MutableHeaders(raw=list(self.raw_headers))
+        headers["content-range"] = f"bytes {start}-{end - 1}/{file_size}"
+        headers["content-length"] = str(end - start)
+        await send({"type": "http.response.start", "status": 206, "headers": headers.raw})
+        if send_header_only:
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return
+        async with _source_reader(self.path) as reader:
+            await _joined_worker(reader.seek, start)
+            more = True
+            while more:
+                chunk = await _joined_worker(reader.read, min(self.chunk_size, end - start))
+                start += len(chunk)
+                more = len(chunk) == self.chunk_size and start < end
+                await send({"type": "http.response.body", "body": chunk, "more_body": more})
+
+    async def _handle_multiple_ranges(self, send, ranges, file_size, send_header_only):
+        boundary = token_hex(13)
+        length, header = self.generate_multipart(ranges, boundary, file_size, self.headers["content-type"])
+        headers = MutableHeaders(raw=list(self.raw_headers))
+        headers["content-type"] = f"multipart/byteranges; boundary={boundary}"
+        headers["content-length"] = str(length)
+        await send({"type": "http.response.start", "status": 206, "headers": headers.raw})
+        if send_header_only:
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return
+        async with _source_reader(self.path) as reader:
+            for start, end in ranges:
+                await send({"type": "http.response.body", "body": header(start, end), "more_body": True})
+                await _joined_worker(reader.seek, start)
+                while start < end:
+                    chunk = await _joined_worker(reader.read, min(self.chunk_size, end - start))
+                    start += len(chunk)
+                    await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                await send({"type": "http.response.body", "body": b"\r\n", "more_body": True})
+            await send({"type": "http.response.body", "body": f"--{boundary}--".encode("latin-1"), "more_body": False})
+
+
+def _snapshot_source(source: Path, destination: Path) -> os.stat_result:
+    original = source.lstat()
+    if not stat.S_ISREG(original.st_mode):
+        raise FileNotFoundError(source)
+    try:
+        os.link(source, destination, follow_symlinks=False)
+    except OSError as exc:
+        if exc.errno not in {errno.EXDEV, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EPERM, errno.EACCES}:
+            raise
+        with _open_source(source) as src:
+            opened = os.fstat(src.fileno())
+            if (not stat.S_ISREG(opened.st_mode)
+                    or (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) != (
+                        original.st_dev, original.st_ino, original.st_size, original.st_mtime_ns)):
+                raise FileNotFoundError(source)
+            with destination.open("xb") as dst:
+                remaining = original.st_size
+                while remaining:
+                    chunk = src.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        raise OSError("Source audio changed while copying")
+                    dst.write(chunk)
+                    remaining -= len(chunk)
+                if src.read(1):
+                    raise OSError("Source audio changed while copying")
+            after = os.fstat(src.fileno())
+            if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != (
+                opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns
+            ) or opened.st_size != original.st_size:
+                raise OSError("Source audio changed while copying")
+    else:
+        linked = destination.lstat()
+        if (not stat.S_ISREG(linked.st_mode)
+                or (linked.st_dev, linked.st_ino) != (original.st_dev, original.st_ino)):
+            raise FileNotFoundError(source)
+    return original
+
+
+async def _source_audio_snapshot(song_id: str, expected_revision: int = Query(..., ge=1)):
     song = _songs.get(song_id)
     if not song:
         raise HTTPException(404, "Song not found")
@@ -161,8 +326,20 @@ def get_source_audio(song_id: str, expected_revision: int = Query(..., ge=1)) ->
     if source is None:
         raise HTTPException(404, "Original audio not found")
     media_type = _AUDIO_MEDIA_TYPES[source.suffix.lower()]
-    # shortcut: a concurrent Song deletion can abort this read; retain a file snapshot if transfers must survive deletion.
-    return FileResponse(source, media_type=media_type, headers={"Cache-Control": "private, no-store"})
+    with tempfile.TemporaryDirectory(prefix=".source-audio-", dir=song_assets_dir()) as folder:
+        snapshot = Path(folder) / "audio"
+        try:
+            original = await _joined_worker(_snapshot_source, source, snapshot)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "Original audio not found") from exc
+        yield snapshot, original, media_type
+
+
+@router.get("/api/songs/{song_id}/source-audio")
+def get_source_audio(snapshot=Depends(_source_audio_snapshot, scope="request")) -> FileResponse:
+    path, original, media_type = snapshot
+    return _SourceAudioResponse(path, stat_result=original, media_type=media_type,
+                                headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/api/validation/settings")
