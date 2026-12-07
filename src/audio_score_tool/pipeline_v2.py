@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shutil
+import tempfile
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
@@ -76,7 +78,13 @@ def _preserve_source_audio(audio_path: Path, output_root: Path) -> Path | None:
         target = song_assets_dir() / job_id / f"original-audio{suffix}"
         target.parent.mkdir(parents=True, exist_ok=True)
         if not target.exists() or target.stat().st_size != audio_path.stat().st_size:
-            shutil.copy2(audio_path, target)
+            fd, name = tempfile.mkstemp(prefix=".source-audio-", dir=target.parent)
+            os.close(fd)
+            try:
+                shutil.copy2(audio_path, name)
+                os.replace(name, target)
+            finally:
+                Path(name).unlink(missing_ok=True)
         return target
     except OSError:
         return None

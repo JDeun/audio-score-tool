@@ -99,7 +99,7 @@ yourmt3 = [
 [package.metadata]
 requires-dist = [
     { name = "brotli", specifier = ">=1.1,<2" },
-    { name = "fastapi", specifier = ">=0.116" },
+    { name = "fastapi", specifier = ">=0.121" },
     { name = "fpdf2", specifier = ">=2.8.8,<3" },
     { name = "httpx2", marker = "extra == 'dev'", specifier = ">=2.12,<3" },
     { name = "huggingface-hub", specifier = ">=0.34,<2" },

@@ -41,3 +41,38 @@ def test_preserve_source_audio_uses_managed_asset(tmp_path: Path, monkeypatch):
 
     assert target == assets / "song-123" / "original-audio.wav"
     assert target.read_bytes() == b"test-audio"
+
+
+def test_source_audio_replacement_preserves_existing_hardlink(tmp_path: Path, monkeypatch):
+    source = tmp_path / 'input.wav'
+    source.write_bytes(b'old')
+    output = tmp_path / 'jobs/song/outputs'
+    output.mkdir(parents=True)
+    assets = tmp_path / 'assets'
+    monkeypatch.setattr(pipeline_v2, 'song_assets_dir', lambda: assets)
+    target = pipeline_v2._preserve_source_audio(source, output)
+    snapshot = tmp_path / 'snapshot.wav'
+    import os
+    os.link(target, snapshot)
+    source.write_bytes(b'new longer audio')
+    assert pipeline_v2._preserve_source_audio(source, output) == target
+    assert target.read_bytes() == b'new longer audio'
+    assert snapshot.read_bytes() == b'old'
+    assert not list(target.parent.glob('.source-audio-*'))
+
+
+def test_source_audio_failed_replacement_keeps_original(tmp_path: Path, monkeypatch):
+    source = tmp_path / 'input.wav'
+    source.write_bytes(b'original')
+    output = tmp_path / 'jobs/song/outputs'
+    output.mkdir(parents=True)
+    assets = tmp_path / 'assets'
+    monkeypatch.setattr(pipeline_v2, 'song_assets_dir', lambda: assets)
+    target = pipeline_v2._preserve_source_audio(source, output)
+    source.write_bytes(b'new content longer')
+    def fail_copy(*args, **kwargs):
+        raise OSError('injected copy failure')
+    monkeypatch.setattr(pipeline_v2.shutil, 'copy2', fail_copy)
+    assert pipeline_v2._preserve_source_audio(source, output) is None
+    assert target.read_bytes() == b'original'
+    assert not list(target.parent.glob('.source-audio-*'))

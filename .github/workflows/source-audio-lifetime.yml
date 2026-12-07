@@ -1,0 +1,56 @@
+name: Source Audio Lifetime
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/audio_score_tool/validation_api.py'
+      - 'src/audio_score_tool/pipeline_v2.py'
+      - 'tests/test_lead_audio_validation.py'
+      - 'tests/test_audio_symbol_validation.py'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - '.github/workflows/source-audio-lifetime.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'src/audio_score_tool/validation_api.py'
+      - 'src/audio_score_tool/pipeline_v2.py'
+      - 'tests/test_lead_audio_validation.py'
+      - 'tests/test_audio_symbol_validation.py'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - '.github/workflows/source-audio-lifetime.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: source-audio-lifetime-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  source-audio:
+    name: source-audio-${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: 0.12.10
+          python-version: '3.12'
+          enable-cache: true
+      - name: Install locked product and test dependencies
+        run: uv sync --frozen --extra dev
+      - name: Verify cancellation, ranges, concurrent deletion and replacement
+        env:
+          AST_DATA_DIR: ${{ runner.temp }}/ast-source-audio
+        run: uv run --frozen pytest -q tests/test_lead_audio_validation.py tests/test_audio_symbol_validation.py
